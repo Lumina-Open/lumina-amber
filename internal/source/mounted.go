@@ -265,17 +265,43 @@ func resolveMountedRoots(root string, configDirs []string) []string {
 		}
 	}
 
+	seen := make(map[string]struct{})
+	addCandidate := func(dir string) {
+		if _, ok := seen[dir]; ok {
+			return
+		}
+		seen[dir] = struct{}{}
+		candidates = append(candidates, dir)
+	}
+
 	for _, sr := range storageRoots {
 		for _, cfgDir := range configDirs {
-			rel := strings.TrimPrefix(cfgDir, "/sdcard/")
-			rel = strings.TrimPrefix(rel, "/storage/emulated/0/")
-			rel = strings.TrimPrefix(rel, "/")
+			cleanCfg := strings.TrimRight(strings.TrimSpace(cfgDir), "/")
+			if cleanCfg == "" {
+				continue
+			}
+			var rel string
+			switch {
+			case cleanCfg == "/sdcard", cleanCfg == "/storage/emulated/0", cleanCfg == "/storage/self/primary":
+				rel = ""
+			case strings.HasPrefix(cleanCfg, "/sdcard/"):
+				rel = strings.TrimPrefix(cleanCfg, "/sdcard/")
+			case strings.HasPrefix(cleanCfg, "/storage/emulated/0/"):
+				rel = strings.TrimPrefix(cleanCfg, "/storage/emulated/0/")
+			case strings.HasPrefix(cleanCfg, "/storage/self/primary/"):
+				rel = strings.TrimPrefix(cleanCfg, "/storage/self/primary/")
+			default:
+				rel = strings.TrimPrefix(cleanCfg, "/")
+			}
 			if rel == "" {
+				if sr != root || len(storageRoots) == 1 {
+					addCandidate(sr)
+				}
 				continue
 			}
 			joined := filepath.Join(sr, filepath.FromSlash(rel))
 			if info, err := os.Stat(joined); err == nil && info.IsDir() {
-				candidates = append(candidates, joined)
+				addCandidate(joined)
 			}
 		}
 	}

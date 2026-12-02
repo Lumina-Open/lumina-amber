@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -205,23 +206,10 @@ func (s *ADBSource) Scan(ctx context.Context, dirs []string, filter model.MediaF
 		dirs = model.DefaultConfig().SourceDirs
 	}
 
-	var quotedDirs []string
-	for _, d := range dirs {
-		d = strings.TrimSpace(d)
-		if d != "" {
-			quotedDirs = append(quotedDirs, posixShellQuote(d))
-		}
-	}
-	if len(quotedDirs) == 0 {
+	script := buildADBScanScript(dirs)
+	if script == "" {
 		return nil, nil
 	}
-
-	// Single-shot POSIX shell loop using toybox find + stat to scan thousands of files in < 1s.
-	// Using "$d/." follows symlinks such as /sdcard -> /storage/self/primary.
-	script := fmt.Sprintf(
-		`for d in %s; do if [ -d "$d" ]; then find "$d/." -type f ! -path '*/.*' ! -name '.*' ! -name '.trashed-*' -exec stat -c '%%s|%%Y|%%n' {} + 2>/dev/null; fi; done`,
-		strings.Join(quotedDirs, " "),
-	)
 
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, s.adbBin, "-s", s.serial, "shell", script)
@@ -261,7 +249,7 @@ func ParseADBScanOutput(sourceID, output string, filter model.MediaFilter) []mod
 		if err != nil {
 			continue
 		}
-		remotePath := strings.Replace(parts[2], "/./", "/", 1)
+		remotePath := path.Clean(parts[2])
 		if _, dup := seen[remotePath]; dup {
 			continue
 		}
@@ -275,7 +263,7 @@ func ParseADBScanOutput(sourceID, output string, filter model.MediaFilter) []mod
 		files = append(files, model.MediaFile{
 			SourceID:   sourceID,
 			RemotePath: remotePath,
-			Name:       filepath.Base(remotePath),
+			Name:       path.Base(remotePath),
 			Size:       size,
 			ModTime:    time.Unix(epochSec, 0),
 			Kind:       kind,
@@ -308,6 +296,37 @@ func (s *ADBSource) RemoteSHA256(ctx context.Context, file model.MediaFile) (str
 		return "", false
 	}
 	return strings.ToLower(fields[0]), true
+}
+
+func buildADBScanScript(dirs []string) string {
+	var quotedDirs []string
+	for _, d := range dirs {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		if trimmed := strings.TrimRight(d, "/"); trimmed != "" {
+			d = trimmed
+		} else {
+			d = "/"
+		}
+		quotedDirs = append(quotedDirs, posixShellQuote(d))
+	}
+	if len(quotedDirs) == 0 {
+		return ""
+	}
+
+	// Single-shot POSIX shell loop using toybox find + stat to scan thousands of files in < 1s.
+	// Probe -H (follow command-line symlinks such as /sdcard -> /storage/self/primary) without
+	// injecting "/./", which would otherwise match hidden-path filters and drop every file.
+	return fmt.Sprintf(
+		`find_h=""; if find -H /dev/null >/dev/null 2>&1; then find_h="-H"; fi; `+
+			`for d in %s; do if [ -d "$d" ]; then target="$d"; `+
+			`if [ -z "$find_h" ]; then case "$target" in */) ;; *) target="$target/" ;; esac; fi; `+
+			`find $find_h "$target" \( -name '.*' -o -path '*/Android/data' -o -path '*/Android/obb' \) -prune -o -type f ! -name '.*' ! -name '.trashed-*' -exec stat -c '%%s|%%Y|%%n' {} +; `+
+			`fi; done`,
+		strings.Join(quotedDirs, " "),
+	)
 }
 
 func posixShellQuote(s string) string {

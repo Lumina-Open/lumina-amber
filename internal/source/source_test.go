@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"lumina-amber/internal/model"
@@ -83,5 +85,131 @@ func TestMountedSourceScan(t *testing.T) {
 	}
 	if len(files) != 2 {
 		t.Fatalf("expected 2 files, got %d: %+v", len(files), files)
+	}
+}
+
+func TestMountedSourceScanGVFSLayout(t *testing.T) {
+	tmp := t.TempDir()
+	internal := filepath.Join(tmp, "内部存储设备")
+	dcim := filepath.Join(internal, "DCIM", "Camera")
+	pics := filepath.Join(internal, "Pictures", "Screenshots")
+	thumbs := filepath.Join(internal, "DCIM", ".thumbnails")
+	_ = os.MkdirAll(dcim, 0o755)
+	_ = os.MkdirAll(pics, 0o755)
+	_ = os.MkdirAll(thumbs, 0o755)
+
+	_ = os.WriteFile(filepath.Join(dcim, "IMG_001.jpg"), []byte("jpegdata"), 0o644)
+	_ = os.WriteFile(filepath.Join(pics, "Screen_001.png"), []byte("pngdata"), 0o644)
+	_ = os.WriteFile(filepath.Join(thumbs, "thumb.jpg"), []byte("thumb"), 0o644)
+
+	ms := NewMountedSource(NewMountedDescriptor(tmp))
+	files, err := ms.Scan(context.Background(), model.DefaultConfig().SourceDirs, model.MediaFilter{
+		IncludePhotos: true,
+		IncludeVideos: true,
+	})
+	if err != nil {
+		t.Fatalf("scan gvfs mounted: %v", err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("expected 2 files in GVFS layout, got %d: %+v", len(files), files)
+	}
+
+	// Also verify "/sdcard" (without trailing slash) maps to the inner storage root without duplicates.
+	rootFiles, err := ms.Scan(context.Background(), []string{"/sdcard", "/sdcard/DCIM"}, model.MediaFilter{
+		IncludePhotos: true,
+		IncludeVideos: true,
+	})
+	if err != nil {
+		t.Fatalf("scan /sdcard on gvfs mounted: %v", err)
+	}
+	if len(rootFiles) != 2 {
+		t.Fatalf("expected 2 unique files when scanning /sdcard, got %d: %+v", len(rootFiles), rootFiles)
+	}
+}
+
+func TestADBSourceScanWithMockADB(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses Linux find and GNU stat -c to execute the generated Android shell script")
+	}
+
+	tmp := t.TempDir()
+	realRoot := filepath.Join(tmp, "storage", "self", "primary")
+	dcimCam := filepath.Join(realRoot, "DCIM", "Camera")
+	thumbs := filepath.Join(realRoot, "DCIM", ".thumbnails")
+	pics := filepath.Join(realRoot, "Pictures", "Screenshots")
+	appData := filepath.Join(realRoot, "Android", "data", "com.example", "files")
+	appObb := filepath.Join(realRoot, "Android", "obb", "com.example")
+
+	for _, dir := range []string{dcimCam, thumbs, pics, appData, appObb} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	_ = os.WriteFile(filepath.Join(dcimCam, "IMG 20261112.jpg"), []byte("jpegdata"), 0o644)
+	_ = os.WriteFile(filepath.Join(dcimCam, "VID_001.mp4"), []byte("mp4data"), 0o644)
+	_ = os.WriteFile(filepath.Join(dcimCam, "empty.jpg"), nil, 0o644)
+	_ = os.WriteFile(filepath.Join(dcimCam, ".hidden.jpg"), []byte("hidden"), 0o644)
+	_ = os.WriteFile(filepath.Join(dcimCam, ".trashed-123-IMG.jpg"), []byte("trashed"), 0o644)
+	_ = os.WriteFile(filepath.Join(thumbs, "thumb.jpg"), []byte("thumb"), 0o644)
+	_ = os.WriteFile(filepath.Join(pics, "shot.PNG"), []byte("pngdata"), 0o644)
+	_ = os.WriteFile(filepath.Join(appData, "cache.jpg"), []byte("cache"), 0o644)
+	_ = os.WriteFile(filepath.Join(appObb, "asset.png"), []byte("asset"), 0o644)
+
+	sdcardLink := filepath.Join(tmp, "sdcard")
+	if err := os.Symlink(realRoot, sdcardLink); err != nil {
+		t.Fatalf("symlink sdcard: %v", err)
+	}
+
+	mockADB := filepath.Join(tmp, "adb")
+	mockScript := "#!/bin/sh\nif [ \"$1\" = \"-s\" ] && [ \"$3\" = \"shell\" ]; then\n  exec sh -c \"$4\"\nfi\nexit 1\n"
+	if err := os.WriteFile(mockADB, []byte(mockScript), 0o755); err != nil {
+		t.Fatalf("write mock adb: %v", err)
+	}
+
+	src := NewADBSource(mockADB, SourceDescriptor{
+		ID:    "adb:test-serial",
+		Name:  "Test Phone (USB)",
+		Kind:  model.SourceADB,
+		State: StateReady,
+	})
+	filter := model.MediaFilter{IncludePhotos: true, IncludeVideos: true}
+
+	// Scan configured subdirs under symlinked /sdcard (with trailing slash and missing Movies dir)
+	files, err := src.Scan(context.Background(), []string{
+		filepath.Join(sdcardLink, "DCIM") + "/",
+		filepath.Join(sdcardLink, "Pictures"),
+		filepath.Join(sdcardLink, "Movies"),
+	}, filter)
+	if err != nil {
+		t.Fatalf("scan subdirs failed: %v", err)
+	}
+	if len(files) != 3 {
+		t.Fatalf("expected 3 valid media files from subdirs, got %d: %+v", len(files), files)
+	}
+
+	// Scan symlink root /sdcard directly (must follow symlink and prune Android/data, Android/obb, and dot-dirs)
+	rootFiles, err := src.Scan(context.Background(), []string{sdcardLink}, filter)
+	if err != nil {
+		t.Fatalf("scan symlink root failed: %v", err)
+	}
+	if len(rootFiles) != 3 {
+		t.Fatalf("expected 3 valid media files from symlink root, got %d: %+v", len(rootFiles), rootFiles)
+	}
+}
+
+func TestBuildADBScanScript(t *testing.T) {
+	script := buildADBScanScript([]string{"/sdcard/DCIM/", " /sdcard/Pictures ", ""})
+	if script == "" {
+		t.Fatal("expected non-empty scan script")
+	}
+	if strings.Contains(script, `"$d/."`) || strings.Contains(script, "/./") {
+		t.Fatalf("scan script must not inject /./ into find root: %s", script)
+	}
+	if !strings.Contains(script, "'/sdcard/DCIM' '/sdcard/Pictures'") {
+		t.Fatalf("unexpected quoted dirs in script: %s", script)
+	}
+	if buildADBScanScript(nil) != "" {
+		t.Fatal("expected empty script for empty dirs")
 	}
 }
